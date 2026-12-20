@@ -1060,8 +1060,9 @@ func _clear_world_for_seed(seed_value: int) -> void:
 	loaded_center = Vector2i(999999, 999999)
 	active_seed = seed_value
 	_init_noise()
-	_update_chunk_streaming(true)
+	# Respawn at the shared world's origin before requesting its center chunk.
 	_respawn_player()
+	_update_chunk_streaming(true)
 	_set_net_status("Connected! Shared world loaded.")
 
 
