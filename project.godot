@@ -5,7 +5,7 @@ config_version=5
 [application]
 config/name="VoxelCraft"
 config/description="Infinite voxel survival and creative sandbox"
-config/version="1.0.0"
+config/version="1.0.1"
 run/main_scene="res://main.tscn"
 config/use_custom_user_dir=true
 config/custom_user_dir_name="VoxelCraft"
