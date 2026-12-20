@@ -5,7 +5,7 @@ extends Node3D
 #  Infinite Voxel Game — Optimized for PC (.exe) & Mobile (.apk)
 #  Fast Local-Array Meshing | Shared Material/Particle Cache
 #  Upgraded Mobile Touch UI | Daytime-Safe Zombies (Burn in Sun)
-#  Villages | Articulated Mobs | Settings | LAN Multiplayer
+#  Villages | Articulated Mobs | Settings | Server-relayed LAN Multiplayer
 # ============================================================
 
 @export_group("Project Extraction")
@@ -81,9 +81,11 @@ const FACES := [
 ]
 
 # Settings & runtime tuning
-var render_distance: int = 3
-var chunks_per_frame: int = 2
-var max_mobs: int = 24
+# Conservative defaults: the original 7x7 radius created 49 large meshes
+# and collision shapes, causing severe frame spikes on modest PCs.
+var render_distance: int = 2
+var chunks_per_frame: int = 1
+var max_mobs: int = 8
 var mouse_sens: float = 0.0025
 var fov_setting: float = 75.0
 var day_speed: float = 0.015
@@ -98,6 +100,8 @@ var particle_mesh: BoxMesh
 var noise: FastNoiseLite
 var active_seed: int = 1337
 var chunk_data: Dictionary = {}
+# Retain only edits for unloaded chunks; discard generated voxel arrays to bound memory.
+var chunk_overrides: Dictionary = {}
 var chunk_meshes: Dictionary = {}
 var chunk_shapes: Dictionary = {}
 var chunk_bodies: Dictionary = {}
@@ -142,7 +146,9 @@ var particles: Array[Dictionary] = []
 var mob_spawn_timer: float = 1.5
 var sun_burn_timer: float = 1.0
 var remote_players: Dictionary = {}
+var remote_player_targets: Dictionary = {}
 var sync_timer: float = 0.0
+const PLAYER_SYNC_INTERVAL := 0.0667 # 15 Hz; server relays client states once.
 
 # Mobile Touch State
 var touch_move := Vector2.ZERO
@@ -174,9 +180,9 @@ func _ready() -> void:
 
 	is_mobile = force_touch_controls or OS.has_feature("mobile") or OS.has_feature("android") or OS.has_feature("ios")
 	if is_mobile:
-		render_distance = 2
+		render_distance = 1
 		chunks_per_frame = 1
-		max_mobs = 14
+		max_mobs = 4
 
 	active_seed = world_seed if world_seed != 0 else randi()
 	particle_mesh = BoxMesh.new()
@@ -286,8 +292,8 @@ func _setup_environment() -> void:
 		sun_light.rotation_degrees = Vector3(-52, 38, 0)
 		sun_light.light_energy = 1.15
 		add_child(sun_light)
-	# Disable expensive dynamic shadows on mobile for smooth FPS
-	sun_light.shadow_enabled = not is_mobile
+	# Realtime shadows on large voxel meshes are expensive and add little here.
+	sun_light.shadow_enabled = false
 
 
 func _setup_water_plane() -> void:
@@ -471,6 +477,11 @@ func _ensure_chunk_data(key: Vector2i) -> PackedByteArray:
 									if data[_local_idx(tx, ty, tz)] == Block.AIR:
 										data[_local_idx(tx, ty, tz)] = Block.LEAVES
 
+	# Restore edited blocks when a chunk is streamed back in.
+	if chunk_overrides.has(key):
+		var changes: Dictionary = chunk_overrides[key]
+		for local_index in changes.keys():
+			data[int(local_index)] = int(changes[local_index])
 	chunk_data[key] = data
 	return data
 
@@ -523,8 +534,12 @@ func _set_block_local(wx: int, y: int, wz: int, block_id: int) -> void:
 	var data: PackedByteArray = _ensure_chunk_data(key)
 	var lx: int = posmod(wx, CHUNK_SIZE)
 	var lz: int = posmod(wz, CHUNK_SIZE)
-	data[_local_idx(lx, y, lz)] = block_id
+	var block_index: int = _local_idx(lx, y, lz)
+	data[block_index] = block_id
 	chunk_data[key] = data
+	var changes: Dictionary = chunk_overrides.get(key, {})
+	changes[block_index] = block_id
+	chunk_overrides[key] = changes
 
 	_rebuild_chunk_mesh(key)
 	if lx == 0: _rebuild_chunk_if_loaded(key + Vector2i(-1, 0))
@@ -557,6 +572,15 @@ func _update_chunk_streaming(build_center_now: bool = false) -> void:
 		chunk_meshes.erase(key)
 		chunk_shapes.erase(key)
 		chunk_bodies.erase(key)
+		chunk_data.erase(key)
+
+	# Drop stale chunk builds after a fast move; don't spend time building chunks
+	# left behind by an old position.
+	var nearby_queue: Array[Vector2i] = []
+	for queued_key in chunk_queue:
+		if absi(queued_key.x - pc.x) <= render_distance and absi(queued_key.y - pc.y) <= render_distance:
+			nearby_queue.append(queued_key)
+	chunk_queue = nearby_queue
 
 	var needed: Array[Vector2i] = []
 	for dz in range(-render_distance, render_distance + 1):
@@ -571,10 +595,9 @@ func _update_chunk_streaming(build_center_now: bool = false) -> void:
 	for k in needed:
 		chunk_queue.append(k)
 
-	if build_center_now:
-		var immediate: int = mini(4, chunk_queue.size())
-		for _i in range(immediate):
-			_create_and_build_chunk(chunk_queue.pop_front())
+	if build_center_now and not chunk_queue.is_empty():
+		# Build only the spawn chunk synchronously; stream the rest over frames.
+		_create_and_build_chunk(chunk_queue.pop_front())
 
 
 func _create_and_build_chunk(key: Vector2i) -> void:
@@ -584,7 +607,7 @@ func _create_and_build_chunk(key: Vector2i) -> void:
 
 	var mesh_inst := MeshInstance3D.new()
 	mesh_inst.material_override = voxel_material
-	mesh_inst.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF if is_mobile else GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+	mesh_inst.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	add_child(mesh_inst)
 
 	var body := StaticBody3D.new()
@@ -928,14 +951,24 @@ func _update_particles(delta: float) -> void:
 		i -= 1
 
 
-# ---------------- Multiplayer (ENet LAN / IP) ----------------
+# ---------------- Multiplayer (server-relayed ENet LAN / IP) ----------------
+
+func _network_connected() -> bool:
+	return multiplayer.multiplayer_peer != null and multiplayer.multiplayer_peer.get_connection_status() == MultiplayerPeer.CONNECTION_CONNECTED
+
 
 func _setup_multiplayer_signals() -> void:
 	multiplayer.peer_connected.connect(_on_peer_connected)
 	multiplayer.peer_disconnected.connect(_on_peer_disconnected)
-	multiplayer.connected_to_server.connect(func(): _set_net_status("Connected!"))
+	multiplayer.connected_to_server.connect(func():
+		_set_net_status("Connected! Syncing world...")
+		sync_timer = 0.0
+	)
 	multiplayer.connection_failed.connect(func(): _set_net_status("Connection failed"))
-	multiplayer.server_disconnected.connect(func(): _set_net_status("Disconnected"))
+	multiplayer.server_disconnected.connect(func():
+		_set_net_status("Disconnected")
+		_clear_remote_players()
+	)
 
 
 func _host_game() -> void:
@@ -944,7 +977,8 @@ func _host_game() -> void:
 	var err: Error = peer.create_server(port, 8)
 	if err == OK:
 		multiplayer.multiplayer_peer = peer
-		_set_net_status("Hosting on port " + str(port))
+		sync_timer = 0.0
+		_set_net_status("Hosting on port " + str(port) + " | World seed " + str(active_seed))
 	else:
 		_set_net_status("Host error: " + str(err))
 
@@ -957,6 +991,7 @@ func _join_game() -> void:
 	var err: Error = peer.create_client(ip, port)
 	if err == OK:
 		multiplayer.multiplayer_peer = peer
+		sync_timer = 0.0
 		_set_net_status("Joining " + ip + ":" + str(port) + "...")
 	else:
 		_set_net_status("Join error: " + str(err))
@@ -970,38 +1005,124 @@ func _set_net_status(msg: String) -> void:
 func _on_peer_connected(id: int) -> void:
 	if id == multiplayer.get_unique_id():
 		return
+	_ensure_remote_player(id, player.global_position if player else Vector3.ZERO)
+	# Only the server chooses the world seed. Joining clients regenerate from
+	# that same seed before any player or block updates are relayed.
+	if multiplayer.is_server():
+		_rpc_receive_world_seed.rpc_id(id, active_seed)
+
+
+func _ensure_remote_player(peer_id: int, spawn_position: Vector3 = Vector3.ZERO) -> void:
+	if peer_id == multiplayer.get_unique_id() or remote_players.has(peer_id):
+		return
 	var built: Dictionary = _build_humanoid_avatar(Color(0.16, 0.66, 0.84), Color(0.22, 0.28, 0.54), Color(0.92, 0.76, 0.60), Color(0.28, 0.16, 0.08))
 	var avatar: Node3D = built["root"]
-	avatar.name = "Peer_" + str(id)
+	avatar.name = "Peer_" + str(peer_id)
 	add_child(avatar)
-	remote_players[id] = avatar
+	avatar.global_position = spawn_position
+	remote_players[peer_id] = avatar
 
 
 func _on_peer_disconnected(id: int) -> void:
 	if remote_players.has(id):
 		(remote_players[id] as Node).queue_free()
 		remote_players.erase(id)
+	remote_player_targets.erase(id)
 
 
-@rpc("any_peer", "call_local", "reliable")
-func _rpc_set_block(wx: int, y: int, wz: int, block_id: int) -> void:
+func _clear_remote_players() -> void:
+	for peer_id in remote_players.keys():
+		(remote_players[peer_id] as Node).queue_free()
+	remote_players.clear()
+	remote_player_targets.clear()
+
+
+func _clear_world_for_seed(seed_value: int) -> void:
+	if seed_value == active_seed:
+		return
+	for mesh_node in chunk_meshes.values():
+		(mesh_node as Node).queue_free()
+	for body_node in chunk_bodies.values():
+		(body_node as Node).queue_free()
+	for mob in mobs:
+		(mob["node"] as Node).queue_free()
+	for particle in particles:
+		(particle["node"] as Node).queue_free()
+	chunk_data.clear()
+	chunk_overrides.clear()
+	chunk_meshes.clear()
+	chunk_shapes.clear()
+	chunk_bodies.clear()
+	chunk_queue.clear()
+	village_chunks.clear()
+	mobs.clear()
+	particles.clear()
+	loaded_center = Vector2i(999999, 999999)
+	active_seed = seed_value
+	_init_noise()
+	_update_chunk_streaming(true)
+	_respawn_player()
+	_set_net_status("Connected! Shared world loaded.")
+
+
+@rpc("authority", "call_remote", "reliable")
+func _rpc_receive_world_seed(seed_value: int) -> void:
+	if not multiplayer.is_server():
+		_clear_world_for_seed(seed_value)
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _rpc_request_block_change(wx: int, y: int, wz: int, block_id: int) -> void:
+	# Client edits are validated by the server and then applied identically
+	# on the host and every connected client.
+	if not multiplayer.is_server() or y < 0 or y >= CHUNK_Y or block_id < Block.AIR or block_id > Block.GLOWSTONE:
+		return
+	_rpc_apply_block_change.rpc(wx, y, wz, block_id)
+
+
+@rpc("authority", "call_local", "reliable")
+func _rpc_apply_block_change(wx: int, y: int, wz: int, block_id: int) -> void:
 	_set_block_local(wx, y, wz, block_id)
 
 
-@rpc("any_peer", "call_remote", "unreliable")
-func _rpc_sync_player(pos: Vector3, yaw: float) -> void:
-	var sender: int = multiplayer.get_remote_sender_id()
-	if not remote_players.has(sender):
-		_on_peer_connected(sender)
-	var av: Node3D = remote_players[sender]
-	av.global_position = pos
-	av.rotation.y = yaw
+@rpc("any_peer", "call_remote", "unreliable_ordered", 1)
+func _rpc_submit_player_state(pos: Vector3, yaw: float) -> void:
+	# Each client sends one compact packet to the server; the server relays it
+	# once to all peers instead of every player broadcasting to every other.
+	if not multiplayer.is_server():
+		return
+	var sender_id: int = multiplayer.get_remote_sender_id()
+	if sender_id <= 0:
+		return
+	_rpc_relay_player_state.rpc(sender_id, pos, yaw)
+
+
+@rpc("authority", "call_local", "unreliable_ordered", 1)
+func _rpc_relay_player_state(peer_id: int, pos: Vector3, yaw: float) -> void:
+	if peer_id == multiplayer.get_unique_id():
+		return
+	_ensure_remote_player(peer_id, pos)
+	remote_player_targets[peer_id] = {"position": pos, "yaw": yaw}
+
+
+func _update_remote_players(delta: float) -> void:
+	var blend: float = clampf(delta * 14.0, 0.0, 1.0)
+	for peer_id in remote_player_targets.keys():
+		if not remote_players.has(peer_id):
+			continue
+		var target: Dictionary = remote_player_targets[peer_id]
+		var avatar: Node3D = remote_players[peer_id]
+		avatar.global_position = avatar.global_position.lerp(target["position"] as Vector3, blend)
+		avatar.rotation.y = lerp_angle(avatar.rotation.y, float(target["yaw"]), blend)
+
 
 func _broadcast_block(pos: Vector3i, block_id: int) -> void:
-	if multiplayer.multiplayer_peer != null and multiplayer.multiplayer_peer.get_connection_status() == MultiplayerPeer.CONNECTION_CONNECTED:
-		_rpc_set_block.rpc(pos.x, pos.y, pos.z, block_id)
-	else:
+	if not _network_connected():
 		_set_block_local(pos.x, pos.y, pos.z, block_id)
+	elif multiplayer.is_server():
+		_rpc_apply_block_change.rpc(pos.x, pos.y, pos.z, block_id)
+	else:
+		_rpc_request_block_change.rpc_id(1, pos.x, pos.y, pos.z, block_id)
 
 
 # ---------------- Player, Held Block & Highlight ----------------
@@ -1447,11 +1568,15 @@ func _process(delta: float) -> void:
 	_update_mobs(delta)
 	_update_particles(delta)
 
-	if multiplayer.multiplayer_peer != null and multiplayer.multiplayer_peer.get_connection_status() == MultiplayerPeer.CONNECTION_CONNECTED:
+	_update_remote_players(delta)
+	if _network_connected():
 		sync_timer -= delta
 		if sync_timer <= 0.0:
-			sync_timer = 0.05
-			_rpc_sync_player.rpc(player.global_position, player.rotation.y)
+			sync_timer = PLAYER_SYNC_INTERVAL
+			if multiplayer.is_server():
+				_rpc_relay_player_state.rpc(multiplayer.get_unique_id(), player.global_position, player.rotation.y)
+			else:
+				_rpc_submit_player_state.rpc_id(1, player.global_position, player.rotation.y)
 
 
 func _physics_process(delta: float) -> void:
