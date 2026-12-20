@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   build:
-    name: Export Windows and Android
+    name: Export compressed Windows and Android
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -49,6 +49,12 @@ jobs:
           use-dotnet: false
           include-templates: true
 
+      - name: Install UPX executable compressor
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y upx-ucl
+          command -v upx || command -v upx-ucl
+
       - name: Configure Android export settings
         shell: bash
         run: |
@@ -79,43 +85,60 @@ jobs:
           mkdir -p build
           godot --headless --path . --export-release "Windows Desktop" build/VoxelCraft.exe
 
+      - name: Compress and verify Windows executable
+        shell: bash
+        run: |
+          UPX_BIN="$(command -v upx || command -v upx-ucl)"
+          echo "Before UPX:"
+          ls -lh build/VoxelCraft.exe
+          "$UPX_BIN" --best --lzma --no-backup build/VoxelCraft.exe
+          "$UPX_BIN" -t build/VoxelCraft.exe
+          echo "After UPX:"
+          ls -lh build/VoxelCraft.exe
+
       - name: Export Android APK
         run: |
           godot --headless --path . --export-debug "Android" build/VoxelCraft.apk
 
-      - name: Package both ports
+      - name: Package compressed ports and tiny source archive
         run: |
-          zip -j build/VoxelCraft-Ports.zip \
+          zip -9 -j build/VoxelCraft-Ports.zip \
             build/VoxelCraft.exe build/VoxelCraft.apk README.md
+          zip -9 -r build/VoxelCraft-Source.zip \
+            project.godot main.tscn voxel_game.gd export_presets.cfg README.md .github/workflows/build.yml
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: VoxelCraft-Windows-EXE-Android-APK
+          name: VoxelCraft-Compressed-Windows-EXE-Android-APK
           path: |
             build/VoxelCraft.exe
             build/VoxelCraft.apk
             build/VoxelCraft-Ports.zip
+            build/VoxelCraft-Source.zip
           if-no-files-found: error
           retention-days: 30
 
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.0
-          name: VoxelCraft v1.0.0
+          tag_name: v1.0.1
+          name: VoxelCraft v1.0.1 — compressed build
           body: |
-            First Godot 4.8 ports of VoxelCraft.
+            Size-optimized Godot 4.8 build.
 
-            - Windows x86_64 executable.
+            - Windows x86_64 executable compressed with UPX.
             - Android arm64 debug-signed APK for sideloading/testing.
             - Combined ZIP containing both ports.
+            - Tiny source-only ZIP for the game code and Godot project.
 
+            The source-only ZIP is much smaller than 1 MB. A standalone Windows EXE or Android APK must include the Godot runtime, so neither can be reduced to the size of the GDScript source alone.
             The Android APK is for testing/sideloading. Play Store publishing requires a private release keystore and an AAB.
           files: |
             build/VoxelCraft.exe
             build/VoxelCraft.apk
             build/VoxelCraft-Ports.zip
+            build/VoxelCraft-Source.zip
           fail_on_unmatched_files: true
           overwrite_files: true
         env:
