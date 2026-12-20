@@ -1,28 +1,43 @@
-# VoxelCraft (Godot)
+# VoxelCraft — Godot 4.8
 
-An infinite voxel sandbox with procedural terrain and chunk meshing, survival/creative modes, mobs, villages, block placement/breaking, touch controls, settings, and ENet multiplayer.
+A lightweight voxel sandbox with offline single-player survival/creative play, procedural chunks, villages, mobs, block editing, touch controls, and ENet LAN/IP multiplayer.
 
-## Requirements
+## Run the Windows build
 
-- Godot **4.8 stable**.
-- The project uses the GL Compatibility renderer for broad desktop and Android support.
+Keep `VoxelCraft.exe` and `VoxelCraft.pck` in the same folder, then launch the EXE. The PCK is the small game-data file; the EXE contains the Godot engine runtime.
 
-## Run in Godot
+## Controls
 
-1. Open this folder in Godot 4.8.
-2. Open `main.tscn` or press **F5** to run the project.
-3. Desktop: WASD to move, mouse to look, Space to jump, Shift to sprint, left click to break blocks, right click to place, number keys to select a hotbar slot, Esc for settings.
-4. Android: touch movement/look and on-screen action controls are enabled automatically.
+- **WASD** move, mouse look, **Space** jump, **Shift** sprint.
+- **Left click** breaks a block; **right click** places one.
+- **1–0** selects hotbar slots; **Esc** opens settings.
+- In creative mode, double-tap **Space** to toggle flight; **Ctrl** flies down.
+- Android touch movement, look, jump, break, and place controls are enabled automatically.
+
+## Performance and multiplayer changes in 1.0.2
+
+- Default view radius reduced from 3 to 2 chunks; mobile uses 1.
+- Only one new chunk is meshed per frame, and spawn builds only its center chunk synchronously.
+- Realtime shadows disabled on voxel chunks/sun to reduce GPU cost.
+- Mob cap reduced to 8 on desktop and 4 on mobile.
+- Unloaded voxel arrays are released; only edited block overrides are retained.
+- The host shares the world seed with new clients, so all peers generate the same terrain.
+- Block edits go through the host; player positions are relayed by the host at 15 Hz and interpolated on clients.
+
+## Multiplayer
+
+The game starts in **offline single-player** without requiring a network connection. To play together, open Settings, host on one device, then join its LAN IP and port `25565` from the other device. For play across the internet, the host must be reachable through firewall/port-forwarding or a public server. The current multiplayer sync covers player movement and block edits; it is not a matchmaking service.
+
+## File sizes
+
+The source-only archive contains the GDScript/project files and is far below 1 MB. A standalone Godot Windows application cannot be 1 MB because the executable includes the engine runtime. The Windows runtime and tiny game-data PCK are separated so the PCK can be compressed independently. The combined ZIP uses maximum DEFLATE compression.
 
 ## Build
 
-Each push to `main` runs the GitHub Actions export pipeline and attaches these files to the GitHub release:
-- `VoxelCraft.exe` — Windows x86_64.
-- `VoxelCraft.apk` — Android arm64 debug-signed APK.
-- `VoxelCraft-Ports.zip` — both binaries and this README.
+Godot 4.8 stable. Pushes to `main` build:
+- `VoxelCraft.exe` + `VoxelCraft.pck` (Windows x86_64)
+- `VoxelCraft.apk` (Android arm64, debug signed for sideload/testing)
+- `VoxelCraft-Ports.zip` (both platform builds)
+- `VoxelCraft-Source.zip` (source only, under 1 MB)
 
-The Android APK is debug-signed for sideloading/testing, not Play Store publication. A Play Store release needs a separately managed private release keystore and an AAB export.
-
-## Multiplayer note
-
-The supplied game code provides ENet host/join controls and player/block synchronization. For internet play across networks, a reachable public host or port forwarding is required; this project does not include matchmaking.
+The APK is debug-signed for testing/sideloading, not Play Store submission. A Play Store release needs a private release keystore and AAB export.
