@@ -1,4 +1,4 @@
-name: Build Windows EXE and Android APK
+name: Build optimized Windows EXE and Android APK
 
 on:
   push:
@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   build:
-    name: Export compressed Windows and Android
+    name: Build optimized VoxelCraft ports
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -49,22 +49,16 @@ jobs:
           use-dotnet: false
           include-templates: true
 
-      - name: Install UPX executable compressor
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y upx-ucl
-          command -v upx || command -v upx-ucl
-
-      - name: Configure Android export settings
+      - name: Configure Android export
         shell: bash
         run: |
           mkdir -p "$HOME/.config/godot" "$HOME/.android"
-          cat > "$HOME/.config/godot/editor_settings-4.tres" <<EOF
+          cat > "$HOME/.config/godot/editor_settings-4.tres" <<EOF_SETTINGS
           [gd_resource type="EditorSettings" format=3]
           [resource]
           export/android/android_sdk_path = "$ANDROID_SDK_ROOT"
           export/android/java_sdk_path = "$JAVA_HOME"
-          EOF
+          EOF_SETTINGS
           keytool -genkeypair -v \
             -keystore "$HOME/.android/debug.keystore" \
             -storepass android \
@@ -76,43 +70,38 @@ jobs:
           echo "GODOT_ANDROID_KEYSTORE_DEBUG_USER=androiddebugkey" >> "$GITHUB_ENV"
           echo "GODOT_ANDROID_KEYSTORE_DEBUG_PASSWORD=android" >> "$GITHUB_ENV"
 
-      - name: Import and validate Godot project
-        run: |
-          godot --headless --editor --path . --import --quit
+      - name: Import and validate project
+        run: godot --headless --editor --path . --import --quit
 
-      - name: Export Windows executable
+      - name: Export Windows EXE and external PCK
         run: |
           mkdir -p build
           godot --headless --path . --export-release "Windows Desktop" build/VoxelCraft.exe
-
-      - name: Compress and verify Windows executable
-        shell: bash
-        run: |
-          UPX_BIN="$(command -v upx || command -v upx-ucl)"
-          echo "Before UPX:"
-          ls -lh build/VoxelCraft.exe
-          "$UPX_BIN" --best --lzma --no-backup build/VoxelCraft.exe
-          "$UPX_BIN" -t build/VoxelCraft.exe
-          echo "After UPX:"
-          ls -lh build/VoxelCraft.exe
+          test -s build/VoxelCraft.exe
+          test -s build/VoxelCraft.pck
+          ls -lh build/VoxelCraft.exe build/VoxelCraft.pck
 
       - name: Export Android APK
         run: |
           godot --headless --path . --export-debug "Android" build/VoxelCraft.apk
+          test -s build/VoxelCraft.apk
+          ls -lh build/VoxelCraft.apk
 
-      - name: Package compressed ports and tiny source archive
+      - name: Create compressed ports and source ZIPs
         run: |
           zip -9 -j build/VoxelCraft-Ports.zip \
-            build/VoxelCraft.exe build/VoxelCraft.apk README.md
-          zip -9 -r build/VoxelCraft-Source.zip \
-            project.godot main.tscn voxel_game.gd export_presets.cfg README.md .github/workflows/build.yml
+            build/VoxelCraft.exe build/VoxelCraft.pck build/VoxelCraft.apk README.md
+          zip -9 -j build/VoxelCraft-Source.zip \
+            project.godot main.tscn voxel_game.gd export_presets.cfg README.md
+          ls -lh build/*
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: VoxelCraft-Compressed-Windows-EXE-Android-APK
+          name: VoxelCraft-Optimized-Windows-Android
           path: |
             build/VoxelCraft.exe
+            build/VoxelCraft.pck
             build/VoxelCraft.apk
             build/VoxelCraft-Ports.zip
             build/VoxelCraft-Source.zip
@@ -122,20 +111,20 @@ jobs:
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.1
-          name: VoxelCraft v1.0.1 — compressed build
+          tag_name: v1.0.2
+          name: VoxelCraft v1.0.2 — smoother multiplayer and smaller package
           body: |
-            Size-optimized Godot 4.8 build.
-
-            - Windows x86_64 executable compressed with UPX.
-            - Android arm64 debug-signed APK for sideloading/testing.
-            - Combined ZIP containing both ports.
-            - Tiny source-only ZIP for the game code and Godot project.
-
-            The source-only ZIP is much smaller than 1 MB. A standalone Windows EXE or Android APK must include the Godot runtime, so neither can be reduced to the size of the GDScript source alone.
-            The Android APK is for testing/sideloading. Play Store publishing requires a private release keystore and an AAB.
+            Performance and multiplayer fixes:
+            - Reduced chunk radius, chunk work per frame, shadows, and mob count.
+            - Release generated voxel arrays when chunks unload, while preserving block edits.
+            - Host distributes the shared world seed to joining clients.
+            - Host-authoritative block edits.
+            - Server-relayed 15 Hz player movement with interpolation.
+            - Windows game data is an external PCK beside the EXE.
+            - Source-only ZIP is under 1 MB.
           files: |
             build/VoxelCraft.exe
+            build/VoxelCraft.pck
             build/VoxelCraft.apk
             build/VoxelCraft-Ports.zip
             build/VoxelCraft-Source.zip
